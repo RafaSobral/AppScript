@@ -1,0 +1,876 @@
+function vincularSubmissionID() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetTally = ss.getSheetByName("Tally Responses");
+  const sheetTest = ss.getSheetByName("Practical Test Form");
+
+  // Obtém todos os dados das duas abas
+  const tallyData = sheetTally.getDataRange().getValues();
+  const testData = sheetTest.getDataRange().getValues();
+
+  // Índices das colunas (ajuste se mudar a ordem)
+  const TALLY_EMAIL_COL = 6; // Coluna "Email" na aba Tally Responses (F)
+  const TALLY_SUBMISSION_COL = 1; // Coluna "Submission ID" (A)
+  const TALLY_DATE_COL = 3; // Coluna "Submitted at" (C)
+  const TEST_EMAIL_COL = 3; // Coluna "Email Address" (C)
+  const TEST_SUBMISSION_COL = 1; // Coluna "Submission ID" (A)
+
+  // Cria um mapa: email -> [submission_id, data]
+  const emailMap = {};
+
+  for (let i = 1; i < tallyData.length; i++) {
+    const email = (tallyData[i][TALLY_EMAIL_COL - 1] || "").toString().trim().toLowerCase();
+    const submissionId = tallyData[i][TALLY_SUBMISSION_COL - 1];
+    const submittedAt = new Date(tallyData[i][TALLY_DATE_COL - 1]);
+
+    if (email) {
+      // Mantém apenas a submissão mais recente
+      if (!emailMap[email] || emailMap[email].date < submittedAt) {
+        emailMap[email] = { id: submissionId, date: submittedAt };
+      }
+    }
+  }
+
+
+  // Atualiza os dados na aba Practical Test Form
+  const updates = [];
+  for (let j = 1; j < testData.length; j++) {
+    const email = (testData[j][TEST_EMAIL_COL - 1] || "").toString().trim().toLowerCase();
+    if (email && emailMap[email]) {
+      const submissionId = emailMap[email].id;
+      const currentValue = testData[j][TEST_SUBMISSION_COL - 1];
+      if (!currentValue || currentValue === "") {
+        // Armazena atualização
+        updates.push({ row: j + 1, value: submissionId });
+      }
+    }
+  }
+
+  
+
+  // Escreve as atualizações na planilha
+  updates.forEach(u => {
+    sheetTest.getRange(u.row, TEST_SUBMISSION_COL).setValue(u.value);
+  });
+ SpreadsheetApp.getUi().alert(`✅ ${updates.length} linhas atualizadas com Submission ID.`);
+ 
+}
+
+function onFormSubmitPracticalTest(e) {
+  // Essa função roda toda vez que chega uma nova resposta no Practical Test Form
+  vincularSubmissionID();
+}
+
+
+
+
+
+function atualizarLinkEntrevistaNaFit() {
+  const calendarId = "pedro@falconmedia.studio"; // seu calendar id
+  const sheetName = "Fit Interview";
+  const SUBMISSION_ID_COL = 1; // A (se não usar, mantive por compat)
+  const EMAIL_COL = 5; // E
+  const INTERVIEW_LINK_COL = 23; // W
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(sheetName);
+  if (!sheet) {
+    Logger.log("Planilha '" + sheetName + "' não encontrada.");
+    return;
+  }
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) {
+    Logger.log("Nenhuma linha com dados na aba " + sheetName);
+    return;
+  }
+
+  // Lê emails e links já existentes
+  const emailsRange = sheet.getRange(2, EMAIL_COL, lastRow - 1, 1);
+  const linksRange = sheet.getRange(2, INTERVIEW_LINK_COL, lastRow - 1, 1);
+  const emailsVals = emailsRange.getValues(); // [[email], [email], ...]
+  const linksVals = linksRange.getValues();
+
+  // Cria mapa email -> rowIndex (1-based relative à planilha)
+  const emailToRow = {};
+  for (let i = 0; i < emailsVals.length; i++) {
+    const raw = emailsVals[i][0];
+    if (!raw) continue;
+    const email = String(raw).trim().toLowerCase();
+    if (email) emailToRow[email] = i + 2; // i=0 -> linha 2
+  }
+
+  // Busca eventos futuros (30 dias)
+  const now = new Date();
+  const later = new Date(now.getTime() + 1000 * 60 * 60 * 24 * 30);
+  let events = [];
+  try {
+    const cal = CalendarApp.getCalendarById(calendarId);
+    events = cal.getEvents(now, later);
+  } catch (e) {
+    Logger.log("Erro ao acessar o calendário: " + e);
+    return;
+  }
+
+  // Monta mapa email -> meetLink a partir dos eventos
+  const linksPorEmail = {};
+  events.forEach(evento => {
+    // tenta getHangoutLink()
+    let meetLink = evento.getHangoutLink ? evento.getHangoutLink() : null;
+
+    // fallback: conference data (caso use novo Meet)
+    if ((!meetLink || meetLink === "") && evento.getConferenceData) {
+      try {
+        const conf = evento.getConferenceData();
+        if (conf && conf.entryPoints && conf.entryPoints.length > 0) {
+          // pega o primeiro entryPoint com URI (normalmente meet)
+          for (let ep of conf.entryPoints) {
+            if (ep && ep.entryPointType && ep.uri) {
+              meetLink = ep.uri;
+              break;
+            }
+          }
+        }
+      } catch (err) {
+        // ignore
+      }
+    }
+
+    if (!meetLink) {
+      // event sem link de Meet — pula
+      return;
+    }
+
+    // pega convidados
+    let guests = [];
+    try {
+      guests = evento.getGuestList().map(g => (g.getEmail() || "").trim().toLowerCase());
+    } catch (err) {
+      // se getGuestList falhar, tenta extrair do título/descrição
+      guests = [];
+    }
+
+    // registra link para cada convidado encontrado
+    guests.forEach(g => {
+      if (g) linksPorEmail[g] = meetLink;
+    });
+
+    // adicional: tenta extrair email no título/descrição (caso não tenha guest list)
+    const title = (evento.getTitle && evento.getTitle()) ? evento.getTitle().toLowerCase() : "";
+    const desc = (evento.getDescription && evento.getDescription()) ? evento.getDescription().toLowerCase() : "";
+    Object.keys(emailToRow).forEach(email => {
+      if (!linksPorEmail[email]) {
+        if (title.indexOf(email) !== -1 || desc.indexOf(email) !== -1) {
+          linksPorEmail[email] = meetLink;
+        }
+      }
+    });
+  });
+
+  Logger.log("Links capturados a partir do calendário: " + JSON.stringify(linksPorEmail));
+
+  // Atualiza as células na aba Fit Interview onde houver match e sem link
+  const updates = [];
+  for (let i = 0; i < emailsVals.length; i++) {
+    const rawEmail = emailsVals[i][0];
+    if (!rawEmail) continue;
+    const email = String(rawEmail).trim().toLowerCase();
+    const currentLink = linksVals[i][0];
+    if (email && !currentLink) {
+      const meet = linksPorEmail[email];
+      if (meet) {
+        // escreve na célula correspondente
+        sheet.getRange(i + 2, INTERVIEW_LINK_COL).setValue(meet);
+        Logger.log("Atualizado link na linha " + (i + 2) + " para " + email + " -> " + meet);
+        updates.push({ row: i + 2, email: email, link: meet });
+      }
+    }
+  }
+
+  if (updates.length === 0) {
+    Logger.log("Nenhuma atualização necessária (ou nenhum match encontrado).");
+  } else {
+    Logger.log("Atualizações realizadas: " + JSON.stringify(updates));
+  }
+}
+
+
+function moveRejectedBySubmissionID() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const initial = ss.getSheetByName("Initial Evaluation");
+  const tally = ss.getSheetByName("Tally Responses");
+  const reproved = ss.getSheetByName("Reproved");
+
+  if (!initial || !tally || !reproved) {
+    SpreadsheetApp.getUi().alert("Erro: alguma aba não foi encontrada.");
+    return;
+  }
+
+  // Colunas
+  const SUB_ID_COL = 0;    // Coluna A = índice 0
+  // Vamos descobrir qual coluna tem "Decision"
+  const headerRow = initial.getRange(1, 1, 1, initial.getLastColumn()).getValues()[0];
+  const STATUS_COL = headerRow.findIndex(col => String(col).toLowerCase().includes("decision"));
+  
+  if (STATUS_COL === -1) {
+    SpreadsheetApp.getUi().alert("Erro: Coluna 'Decision' não encontrada em Initial Evaluation");
+    return;
+  }
+  
+  Logger.log("Coluna Decision encontrada no índice: " + STATUS_COL);
+
+  // 1. Ler Initial Evaluation para encontrar IDs rejeitados
+  const initialData = initial.getRange(2, 1, initial.getLastRow() - 1, initial.getLastColumn()).getValues();
+
+  // CORREÇÃO: Converter tudo para string e trim para garantir comparação correta
+  const rejectedIDs = [];
+  const rejectedRows = []; // Guardar o número da linha também
+  
+  initialData.forEach((row, index) => {
+    if (String(row[STATUS_COL]).toLowerCase().trim().includes("reject")) {
+      const id = String(row[SUB_ID_COL]).trim();
+      rejectedIDs.push(id);
+      rejectedRows.push(index + 2); // +2 porque começa na linha 2
+    }
+  });
+
+  if (rejectedIDs.length === 0) {
+    SpreadsheetApp.getUi().alert("Nenhum candidato com Reject encontrado.");
+    return;
+  }
+
+  Logger.log("IDs rejeitados encontrados: " + rejectedIDs.length);
+  Logger.log("IDs: " + rejectedIDs.join(", "));
+
+  // 2. Ler Tally Responses onde estão os dados reais
+  const lastRowTally = tally.getLastRow();
+  const lastColTally = tally.getLastColumn();
+
+  if (lastRowTally < 2) {
+    SpreadsheetApp.getUi().alert("Nenhum dado em Tally Responses.");
+    return;
+  }
+
+  Logger.log("Tally tem " + lastColTally + " colunas");
+  Logger.log("Reproved tem " + reproved.getLastColumn() + " colunas");
+
+  const tallyData = tally.getRange(2, 1, lastRowTally - 1, lastColTally).getValues();
+
+  let rowsToDelete = [];
+  let movedCount = 0;
+  const initialRowsToClean = []; // Guardar linhas do Initial Evaluation para limpar
+
+  tallyData.forEach((row, index) => {
+    // CORREÇÃO: Converter para string e trim também aqui
+    const submission = String(row[SUB_ID_COL]).trim();
+    
+    if (rejectedIDs.includes(submission)) {
+      Logger.log(`Encontrado: ${submission} - Linha ${index + 2} do Tally`);
+      
+      // move para Reproved - INSERIR na linha 2 (sempre no topo)
+      try {
+        reproved.insertRowBefore(2);
+        reproved.getRange(2, 1, 1, row.length).setValues([row]);
+        Logger.log(`✓ Linha inserida em Reproved na linha 2`);
+        
+        // Encontrar qual linha do Initial Evaluation tem esse ID
+        const initialRowIndex = rejectedRows[rejectedIDs.indexOf(submission)];
+        initialRowsToClean.push(initialRowIndex);
+        
+      } catch (e) {
+        Logger.log(`✗ ERRO ao adicionar: ${e.message}`);
+      }
+      
+      // marcar para apagar
+      rowsToDelete.push(index + 2); // +2 porque começa na linha 2
+      movedCount++;
+    }
+  });
+
+  Logger.log("Linhas a mover: " + movedCount);
+
+  // 3. Limpar colunas H, I, J, L, M, N, O, P, R na aba Initial Evaluation
+  // H=8, I=9, J=10, L=12, M=13, N=14, O=15, P=16, R=18 (coluna, não índice)
+  const colunasParaLimpar = [8, 9, 10, 12, 13, 14, 15, 16, 18];
+  
+  initialRowsToClean.forEach(rowNum => {
+    colunasParaLimpar.forEach(col => {
+      try {
+        initial.getRange(rowNum, col).setValue("");
+        Logger.log(`✓ Limpou linha ${rowNum}, coluna ${col} em Initial Evaluation`);
+      } catch (e) {
+        Logger.log(`✗ ERRO ao limpar linha ${rowNum}, coluna ${col}: ${e.message}`);
+      }
+    });
+  });
+
+  // 4. Deletar de baixo pra cima do Tally
+  rowsToDelete.reverse().forEach(r => tally.deleteRow(r));
+
+  SpreadsheetApp.getUi().alert(`Processo concluído! ${movedCount} linha(s) movida(s) para Reproved.`);
+}
+
+
+function moveRejectedFromFitInterview() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const fitInterview = ss.getSheetByName("Fit Interview");
+  const tally = ss.getSheetByName("Tally Responses");
+  const reproved = ss.getSheetByName("Reproved");
+
+  if (!fitInterview || !tally || !reproved) {
+    SpreadsheetApp.getUi().alert("Erro: alguma aba não foi encontrada (Fit Interview, Tally Responses ou Reproved).");
+    return;
+  }
+
+  // Descobrir qual coluna tem "Submission ID" e "Approved"
+  const headerRow = fitInterview.getRange(1, 1, 1, fitInterview.getLastColumn()).getValues()[0];
+  
+  const SUB_ID_COL = headerRow.findIndex(col => 
+    String(col).toLowerCase().includes("submission") && 
+    String(col).toLowerCase().includes("id")
+  );
+  
+  const APPROVED_COL = headerRow.findIndex(col => 
+    String(col).toLowerCase().includes("approved")
+  );
+  
+  if (SUB_ID_COL === -1) {
+    SpreadsheetApp.getUi().alert("Erro: Coluna 'Submission ID' não encontrada em Fit Interview");
+    return;
+  }
+  
+  if (APPROVED_COL === -1) {
+    SpreadsheetApp.getUi().alert("Erro: Coluna 'Approved' não encontrada em Fit Interview");
+    return;
+  }
+  
+  Logger.log("Coluna Submission ID encontrada no índice: " + SUB_ID_COL);
+  Logger.log("Coluna Approved encontrada no índice: " + APPROVED_COL);
+
+  // 1. Ler Fit Interview para encontrar IDs reprovados (onde Approved está marcado como "No")
+  const lastRowFit = fitInterview.getLastRow();
+  if (lastRowFit < 2) {
+    SpreadsheetApp.getUi().alert("Nenhum dado em Fit Interview.");
+    return;
+  }
+
+  const fitData = fitInterview.getRange(2, 1, lastRowFit - 1, fitInterview.getLastColumn()).getValues();
+
+  // Pegar IDs e números de linha onde Approved = "No"
+  const rejectedIDs = [];
+  const fitRowsToClean = [];
+
+  fitData.forEach((row, index) => {
+    const approvedValue = String(row[APPROVED_COL]).toLowerCase().trim();
+    if (approvedValue === "no") {
+      const id = String(row[SUB_ID_COL]).trim();
+      rejectedIDs.push(id);
+      fitRowsToClean.push(index + 2); // +2 porque começa na linha 2
+    }
+  });
+
+  if (rejectedIDs.length === 0) {
+    SpreadsheetApp.getUi().alert("Nenhum candidato reprovado encontrado em Fit Interview.");
+    return;
+  }
+
+  Logger.log("IDs reprovados encontrados: " + rejectedIDs.length);
+  Logger.log("IDs: " + rejectedIDs.join(", "));
+
+  // 2. Ler Tally Responses onde estão os dados completos
+  const lastRowTally = tally.getLastRow();
+  const lastColTally = tally.getLastColumn();
+
+  if (lastRowTally < 2) {
+    SpreadsheetApp.getUi().alert("Nenhum dado em Tally Responses.");
+    return;
+  }
+
+  // Encontrar coluna Submission ID no Tally
+  const tallyHeaderRow = tally.getRange(1, 1, 1, lastColTally).getValues()[0];
+  const TALLY_SUB_ID_COL = tallyHeaderRow.findIndex(col => 
+    String(col).toLowerCase().includes("submission") && 
+    String(col).toLowerCase().includes("id")
+  );
+
+  if (TALLY_SUB_ID_COL === -1) {
+    SpreadsheetApp.getUi().alert("Erro: Coluna 'Submission ID' não encontrada em Tally Responses");
+    return;
+  }
+
+  Logger.log("Tally: Coluna Submission ID no índice: " + TALLY_SUB_ID_COL);
+
+  const tallyData = tally.getRange(2, 1, lastRowTally - 1, lastColTally).getValues();
+
+  let rowsToDelete = [];
+  let movedCount = 0;
+
+  tallyData.forEach((row, index) => {
+    const submission = String(row[TALLY_SUB_ID_COL]).trim();
+    
+    if (rejectedIDs.includes(submission)) {
+      Logger.log(`Encontrado: ${submission} - Linha ${index + 2} do Tally`);
+      
+      // Move para Reproved - INSERIR na linha 2 (sempre no topo)
+      try {
+        reproved.insertRowBefore(2);
+        reproved.getRange(2, 1, 1, row.length).setValues([row]);
+        Logger.log(`✓ Linha inserida em Reproved na linha 2`);
+      } catch (e) {
+        Logger.log(`✗ ERRO ao adicionar: ${e.message}`);
+      }
+      
+      // Marcar para apagar do Tally
+      rowsToDelete.push(index + 2); // +2 porque começa na linha 2
+      movedCount++;
+    }
+  });
+
+  Logger.log("Linhas a mover: " + movedCount);
+
+  // 3. Limpar colunas I, J, K, L, M, R, U, V e desmarcar S, T na aba Fit Interview
+  // I=9, J=10, K=11, L=12, M=13, R=18, U=21, V=22, S=19, T=20
+  const colunasParaLimpar = [9, 10, 11, 12, 13, 18, 21, 22]; // I, J, K, L, M, R, U, V
+  const colunasParaDesmarcar = [19, 20]; // S, T
+  
+  fitRowsToClean.forEach(rowNum => {
+    // Limpar colunas
+    colunasParaLimpar.forEach(col => {
+      try {
+        fitInterview.getRange(rowNum, col).setValue("");
+        Logger.log(`✓ Limpou linha ${rowNum}, coluna ${col} em Fit Interview`);
+      } catch (e) {
+        Logger.log(`✗ ERRO ao limpar linha ${rowNum}, coluna ${col}: ${e.message}`);
+      }
+    });
+    
+    // Desmarcar colunas S e T (colocar vazio ou FALSE)
+    colunasParaDesmarcar.forEach(col => {
+      try {
+        fitInterview.getRange(rowNum, col).setValue(""); // ou .setValue(false) se for checkbox
+        Logger.log(`✓ Desmarcou linha ${rowNum}, coluna ${col} em Fit Interview`);
+      } catch (e) {
+        Logger.log(`✗ ERRO ao desmarcar linha ${rowNum}, coluna ${col}: ${e.message}`);
+      }
+    });
+  });
+
+  // 4. Deletar do Tally de baixo pra cima
+  rowsToDelete.reverse().forEach(r => tally.deleteRow(r));
+
+  SpreadsheetApp.getUi().alert(`Processo concluído! ${movedCount} linha(s) movida(s) para Reproved e colunas limpas em Fit Interview.`);
+}
+
+function moveRejectedCombined() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const practicalEval = ss.getSheetByName("Practical Test Evaluation");
+  const tally = ss.getSheetByName("Tally Responses");
+  const practicalForm = ss.getSheetByName("Practical Test Form");
+  const reproved = ss.getSheetByName("Reproved");
+
+  if (!practicalEval || !tally || !practicalForm || !reproved) {
+    SpreadsheetApp.getUi().alert("Erro: alguma aba não foi encontrada.");
+    return;
+  }
+
+  const SUB_ID_COL = 0; // Coluna A
+
+  // 1. Encontrar coluna "Approved" (ou similar) em Practical Test Evaluation
+  const headerRow = practicalEval.getRange(1, 1, 1, practicalEval.getLastColumn()).getValues()[0];
+  const STATUS_COL = headerRow.findIndex(col => 
+    String(col).toLowerCase().includes("approved") || 
+    String(col).toLowerCase().includes("decision")
+  );
+  
+  if (STATUS_COL === -1) {
+    SpreadsheetApp.getUi().alert("Erro: Coluna de status não encontrada em Practical Test Evaluation");
+    return;
+  }
+  
+  Logger.log("Coluna de status encontrada no índice: " + STATUS_COL);
+
+  // 2. Ler Practical Test Evaluation para encontrar IDs rejeitados
+  const evalData = practicalEval.getRange(2, 1, practicalEval.getLastRow() - 1, practicalEval.getLastColumn()).getValues();
+
+  const rejectedIDs = [];
+  const evalRowsToClean = []; // Guardar números das linhas para limpar
+
+  evalData.forEach((row, index) => {
+    if (String(row[STATUS_COL]).toLowerCase().trim().includes("reject")) {
+      const id = String(row[SUB_ID_COL]).trim();
+      rejectedIDs.push(id);
+      evalRowsToClean.push(index + 2); // +2 porque começa na linha 2
+    }
+  });
+
+  if (rejectedIDs.length === 0) {
+    SpreadsheetApp.getUi().alert("Nenhum candidato com Reject encontrado.");
+    return;
+  }
+
+  Logger.log("IDs rejeitados encontrados: " + rejectedIDs.length);
+  Logger.log("IDs: " + rejectedIDs.join(", "));
+
+  // 3. Ler dados de ambas as abas
+  const tallyData = tally.getRange(2, 1, Math.max(1, tally.getLastRow() - 1), tally.getLastColumn()).getValues();
+  const practicalData = practicalForm.getRange(2, 1, Math.max(1, practicalForm.getLastRow() - 1), practicalForm.getLastColumn()).getValues();
+
+  Logger.log("Tally tem " + tally.getLastColumn() + " colunas");
+  Logger.log("Practical Form tem " + practicalForm.getLastColumn() + " colunas");
+
+  // 4. Criar mapa de dados por ID
+  const dataByID = {};
+
+  // Adicionar dados do Tally
+  tallyData.forEach((row, index) => {
+    const id = String(row[SUB_ID_COL]).trim();
+    if (rejectedIDs.includes(id)) {
+      dataByID[id] = {
+        tallyRow: row,
+        practicalRow: null,
+        tallyIndex: index + 2
+      };
+    }
+  });
+
+  // Adicionar dados do Practical Form
+  practicalData.forEach((row, index) => {
+    const id = String(row[SUB_ID_COL]).trim();
+    if (rejectedIDs.includes(id)) {
+      if (dataByID[id]) {
+        dataByID[id].practicalRow = row;
+        dataByID[id].practicalIndex = index + 2;
+      } else {
+        dataByID[id] = {
+          tallyRow: null,
+          practicalRow: row,
+          practicalIndex: index + 2
+        };
+      }
+    }
+  });
+
+  // 5. Combinar e mover dados
+  let movedCount = 0;
+  const tallyRowsToDelete = [];
+  const practicalRowsToDelete = [];
+
+  Object.keys(dataByID).forEach(id => {
+    const data = dataByID[id];
+    
+    // Combinar: [dados Tally | dados Practical]
+    const combinedRow = [];
+    
+    if (data.tallyRow) {
+      combinedRow.push(...data.tallyRow);
+    }
+    
+    if (data.practicalRow) {
+      combinedRow.push(...data.practicalRow);
+    }
+
+    Logger.log(`ID ${id}: Tally=${data.tallyRow ? 'SIM' : 'NÃO'}, Practical=${data.practicalRow ? 'SIM' : 'NÃO'}`);
+
+    // Inserir na linha 2 de Reproved
+    try {
+      reproved.insertRowBefore(2);
+      reproved.getRange(2, 1, 1, combinedRow.length).setValues([combinedRow]);
+      Logger.log(`✓ ID ${id} inserido em Reproved`);
+      movedCount++;
+
+      // Marcar linhas para deletar
+      if (data.tallyRow && data.tallyIndex) {
+        tallyRowsToDelete.push(data.tallyIndex);
+      }
+      if (data.practicalRow && data.practicalIndex) {
+        practicalRowsToDelete.push(data.practicalIndex);
+      }
+    } catch (e) {
+      Logger.log(`✗ ERRO ao mover ID ${id}: ${e.message}`);
+    }
+  });
+
+  // 6. Deletar linhas originais (de baixo pra cima)
+  tallyRowsToDelete.sort((a, b) => b - a).forEach(row => {
+    try {
+      tally.deleteRow(row);
+    } catch (e) {
+      Logger.log(`Erro ao deletar linha ${row} do Tally: ${e.message}`);
+    }
+  });
+
+  practicalRowsToDelete.sort((a, b) => b - a).forEach(row => {
+    try {
+      practicalForm.deleteRow(row);
+    } catch (e) {
+      Logger.log(`Erro ao deletar linha ${row} do Practical Form: ${e.message}`);
+    }
+  });
+
+  // 7. Limpar colunas C até K (exceto L) em Practical Test Evaluation
+  // e TODAS as colunas em Practical Test Form
+  const colunasParaLimparEval = [3, 4, 5, 6, 7, 8, 9, 10, 11]; // C até K para Eval
+  
+  // Limpar em Practical Test Evaluation
+  evalRowsToClean.forEach(rowNum => {
+    colunasParaLimparEval.forEach(col => {
+      try {
+        practicalEval.getRange(rowNum, col).setValue("");
+        Logger.log(`✓ Limpou Practical Eval - linha ${rowNum}, coluna ${col}`);
+      } catch (e) {
+        Logger.log(`✗ ERRO ao limpar Practical Eval linha ${rowNum}, coluna ${col}: ${e.message}`);
+      }
+    });
+  });
+
+  // Limpar TODAS as colunas em Practical Test Form (mesmos IDs rejeitados)
+  const totalColsPractical = practicalForm.getLastColumn();
+  
+  practicalData.forEach((row, index) => {
+    const id = String(row[SUB_ID_COL]).trim();
+    if (rejectedIDs.includes(id)) {
+      const rowNum = index + 2;
+      try {
+        // Limpar a linha inteira (todas as colunas)
+        practicalForm.getRange(rowNum, 1, 1, totalColsPractical).clearContent();
+        Logger.log(`✓ Limpou TODA a linha ${rowNum} em Practical Form`);
+      } catch (e) {
+        Logger.log(`✗ ERRO ao limpar Practical Form linha ${rowNum}: ${e.message}`);
+      }
+    }
+  });
+
+  SpreadsheetApp.getUi().alert(`Processo concluído! ${movedCount} registro(s) movido(s) para Reproved e colunas limpas.`);
+}
+
+function moveFinalInterview() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const finalInterview = ss.getSheetByName("Final Interview");
+  const tally = ss.getSheetByName("Tally Responses");
+  const practicalForm = ss.getSheetByName("Practical Test Form");
+  const reproved = ss.getSheetByName("Reproved");
+  const approved = ss.getSheetByName("Approved");
+
+  if (!finalInterview || !tally || !practicalForm || !reproved || !approved) {
+    SpreadsheetApp.getUi().alert("Erro: alguma aba não foi encontrada.");
+    return;
+  }
+
+  const SUB_ID_COL = 0; // Coluna A
+
+  // 1. Encontrar coluna "Approved" em Final Interview
+  const headerRow = finalInterview.getRange(1, 1, 1, finalInterview.getLastColumn()).getValues()[0];
+  const STATUS_COL = headerRow.findIndex(col => 
+    String(col).toLowerCase().includes("approved")
+  );
+  
+  if (STATUS_COL === -1) {
+    SpreadsheetApp.getUi().alert("Erro: Coluna 'Approved' não encontrada em Final Interview");
+    return;
+  }
+  
+  Logger.log("Coluna Approved encontrada no índice: " + STATUS_COL);
+
+  // 2. Ler Final Interview para encontrar IDs com Yes/No
+  const finalData = finalInterview.getRange(2, 1, Math.max(1, finalInterview.getLastRow() - 1), finalInterview.getLastColumn()).getValues();
+
+  const approvedIDs = [];
+  const rejectedIDs = [];
+
+  finalData.forEach(row => {
+    const id = String(row[SUB_ID_COL]).trim();
+    const status = String(row[STATUS_COL]).toLowerCase().trim();
+    
+    if (status === "yes") {
+      approvedIDs.push(id);
+    } else if (status === "no") {
+      rejectedIDs.push(id);
+    }
+    // "Maybe" não entra em nenhuma lista
+  });
+
+  if (approvedIDs.length === 0 && rejectedIDs.length === 0) {
+    SpreadsheetApp.getUi().alert("Nenhum candidato com Yes ou No encontrado.");
+    return;
+  }
+
+  Logger.log("IDs aprovados (Yes): " + approvedIDs.length);
+  Logger.log("IDs reprovados (No): " + rejectedIDs.length);
+
+  // 3. Limpar colunas em Final Interview ANTES de mover
+  cleanFinalInterviewColumns(finalInterview, [...approvedIDs, ...rejectedIDs], SUB_ID_COL);
+
+  // 4. Ler dados de ambas as abas
+  const tallyData = tally.getRange(2, 1, Math.max(1, tally.getLastRow() - 1), tally.getLastColumn()).getValues();
+  const practicalData = practicalForm.getRange(2, 1, Math.max(1, practicalForm.getLastRow() - 1), practicalForm.getLastColumn()).getValues();
+
+  // 5. Processar IDs aprovados (Yes)
+  let approvedCount = processIDs(approvedIDs, tallyData, practicalData, approved, tally, practicalForm, SUB_ID_COL);
+
+  // 6. Processar IDs reprovados (No)
+  let rejectedCount = processIDs(rejectedIDs, tallyData, practicalData, reproved, tally, practicalForm, SUB_ID_COL);
+
+  SpreadsheetApp.getUi().alert(
+    `Processo concluído!\n` +
+    `${approvedCount} movido(s) para Approved\n` +
+    `${rejectedCount} movido(s) para Reproved`
+  );
+}
+
+function cleanFinalInterviewColumns(finalSheet, processedIDs, SUB_ID_COL) {
+  if (processedIDs.length === 0) {
+    Logger.log("Nenhum ID para processar");
+    return;
+  }
+
+  Logger.log("IDs a limpar: " + processedIDs.join(", "));
+
+  const lastRow = finalSheet.getLastRow();
+  if (lastRow < 2) {
+    Logger.log("Nenhuma linha de dados em Final Interview");
+    return;
+  }
+
+  // Ler apenas coluna A para encontrar IDs
+  const idsRange = finalSheet.getRange(2, 1, lastRow - 1, 1);
+  const ids = idsRange.getValues();
+
+  // Colunas a limpar: N=14,O=15,P=16,Q=17,R=18,S=19,T=20,U=21,V=22,X=24,AB=28,AC=29
+  const colsToClean = [14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 28, 29];
+  // Colunas checkbox: Z=26,AA=27
+  const colsToUncheck = [26, 27];
+
+  let cleanedCount = 0;
+
+  ids.forEach((row, index) => {
+    const id = String(row[0]).trim();
+    const rowNumber = index + 2;
+    
+    if (processedIDs.includes(id)) {
+      Logger.log(`Limpando linha ${rowNumber} para ID: ${id}`);
+      
+      // Limpar colunas específicas - usando clearContent para preservar fórmulas em outras colunas
+      colsToClean.forEach(colNum => {
+        try {
+          finalSheet.getRange(rowNumber, colNum).clearContent();
+        } catch (e) {
+          Logger.log(`Erro ao limpar coluna ${colNum}: ${e.message}`);
+        }
+      });
+
+      // Desmarcar checkboxes
+      colsToUncheck.forEach(colNum => {
+        try {
+          finalSheet.getRange(rowNumber, colNum).uncheck();
+        } catch (e) {
+          // Se não for checkbox, tenta setValue(false)
+          try {
+            finalSheet.getRange(rowNumber, colNum).setValue(false);
+          } catch (e2) {
+            Logger.log(`Erro ao desmarcar coluna ${colNum}: ${e2.message}`);
+          }
+        }
+      });
+      
+      cleanedCount++;
+    }
+  });
+
+  Logger.log(`✓ ${cleanedCount} linha(s) limpas em Final Interview`);
+}
+
+function processIDs(idList, tallyData, practicalData, destSheet, tallySheet, practicalSheet, SUB_ID_COL) {
+  if (idList.length === 0) return 0;
+
+  // Criar mapa de dados por ID
+  const dataByID = {};
+
+  // Adicionar dados do Tally
+  tallyData.forEach((row, index) => {
+    const id = String(row[SUB_ID_COL]).trim();
+    if (idList.includes(id)) {
+      dataByID[id] = {
+        tallyRow: row,
+        practicalRow: null,
+        tallyIndex: index + 2
+      };
+    }
+  });
+
+  // Adicionar dados do Practical Form
+  practicalData.forEach((row, index) => {
+    const id = String(row[SUB_ID_COL]).trim();
+    if (idList.includes(id)) {
+      if (dataByID[id]) {
+        dataByID[id].practicalRow = row;
+        dataByID[id].practicalIndex = index + 2;
+      } else {
+        dataByID[id] = {
+          tallyRow: null,
+          practicalRow: row,
+          practicalIndex: index + 2
+        };
+      }
+    }
+  });
+
+  // Combinar e mover dados
+  let movedCount = 0;
+  const tallyRowsToDelete = [];
+  const practicalRowsToDelete = [];
+
+  Object.keys(dataByID).forEach(id => {
+    const data = dataByID[id];
+    
+    // Combinar: [dados Tally | dados Practical]
+    const combinedRow = [];
+    
+    if (data.tallyRow) {
+      combinedRow.push(...data.tallyRow);
+    }
+    
+    if (data.practicalRow) {
+      combinedRow.push(...data.practicalRow);
+    }
+
+    // Inserir na linha 2
+    try {
+      destSheet.insertRowBefore(2);
+      destSheet.getRange(2, 1, 1, combinedRow.length).setValues([combinedRow]);
+      Logger.log(`✓ ID ${id} inserido em ${destSheet.getName()}`);
+      movedCount++;
+
+      // Marcar linhas para deletar
+      if (data.tallyRow && data.tallyIndex) {
+        tallyRowsToDelete.push(data.tallyIndex);
+      }
+      if (data.practicalRow && data.practicalIndex) {
+        practicalRowsToDelete.push(data.practicalIndex);
+      }
+    } catch (e) {
+      Logger.log(`✗ ERRO ao mover ID ${id}: ${e.message}`);
+    }
+  });
+
+  // Deletar linhas originais (de baixo pra cima)
+  tallyRowsToDelete.sort((a, b) => b - a).forEach(row => {
+    try {
+      tallySheet.deleteRow(row);
+    } catch (e) {
+      Logger.log(`Erro ao deletar linha ${row} do Tally: ${e.message}`);
+    }
+  });
+
+  practicalRowsToDelete.sort((a, b) => b - a).forEach(row => {
+    try {
+      practicalSheet.deleteRow(row);
+    } catch (e) {
+      Logger.log(`Erro ao deletar linha ${row} do Practical Form: ${e.message}`);
+    }
+  });
+
+  return movedCount;
+}
